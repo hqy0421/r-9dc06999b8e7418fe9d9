@@ -3,7 +3,7 @@ import { mkdir, readFile, readdir, rename, writeFile, unlink } from 'node:fs/pro
 import { resolve, join } from 'node:path';
 import { slug } from '../catalog/validate.mjs';
 
-const types = new Set(['runs', 'plans', 'proofs']);
+const types = new Set(['runs', 'plans', 'proofs', 'decisions']);
 
 export function archiveId(type) {
   return type + '-' + Date.now().toString(36) + '-' + randomBytes(5).toString('hex');

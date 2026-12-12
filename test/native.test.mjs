@@ -15,6 +15,29 @@ import { assemblePlan } from '../src/packaging/plan.mjs';
 import { compareWitnesses, releaseDecision } from '../src/packaging/proof.mjs';
 import { downloadPlan } from '../src/packaging/delivery.mjs';
 import { makeSerialQueue, openArchive } from '../src/service/archive.mjs';
+import { carryPlan } from '../src/atlas/decisions.mjs';
+import { digest } from '../src/catalog/workspace.mjs';
+
+function tinyVersion(id, sheets) {
+  const built = sheets.map(({ file, kind = 'entry', label = file, text }) => {
+    const tree = parseStylesheet(text, file);
+    return {
+      file, kind, label, text, tree,
+      url: '/styles/' + id + '/' + file,
+      hash: digest(text),
+      size: Buffer.byteLength(text),
+    };
+  });
+  const hashInput = built.map(sheet => sheet.file + '=' + sheet.hash).join('\n');
+  return {
+    id,
+    hash: digest(hashInput),
+    stylesheetBytes: built.reduce((total, sheet) => total + sheet.size, 0),
+    sheets: built,
+    entries: built.filter(sheet => sheet.kind === 'entry'),
+    sheet: name => built.find(sheet => sheet.file === name),
+  };
+}
 
 async function sample() {
   const catalog = await openCatalog();
@@ -82,6 +105,117 @@ test('matrix filters scoped rule evidence and checks source identity', async () 
   assert.deepEqual(scoped.rows.map(row => row.id), [rule.id]);
   assert.equal(matrix.perScenario[0].uniqueBytes, rule.bytes);
   assert.throws(() => makeMatrix(version, [{ ...run, sourceHash: 'old' }]), /single source/);
+});
+
+test('a source revision review pairs a deleted rule with its re-added destination', async () => {
+  const { catalog } = await sample();
+  const report = compareRevisions(catalog.version('folio'), catalog.version('revised'), [], []);
+  const moved = report.migrations.find(row => row.from.label === '.overflow-card');
+  assert.equal(moved.status, 'moved');
+  assert.equal(moved.reason, 'unique-destination');
+  assert.equal(moved.to.file, 'foundation.css');
+  assert.equal(report.counts.deleted, 0);
+  assert.equal(report.added.find(row => row.label === '.overflow-card').paired, true);
+  const added = report.rows.find(row => row.status === 'added');
+  assert.equal(added.migration.id, moved.id);
+  const removed = report.rows.find(row => row.status === 'removed');
+  assert.equal(removed.migration.id, moved.id);
+});
+
+test('equal destination candidates stay open until an editor confirms one', () => {
+  const before = tinyVersion('before', [
+    { file: 'base.css', text: '.keep { color: red; }\n' },
+    { file: 'legacy.css', text: '.signal { color: navy; }\n' },
+  ]);
+  const after = tinyVersion('after', [
+    { file: 'base.css', text: '.keep { color: red; }\n.signal { color: navy; }\n' },
+    { file: 'extra.css', text: '.signal { color: navy; }\n' },
+  ]);
+  const fromRule = before.sheets[1].tree.rules[0].id;
+  const right = after.sheets[1].tree.rules[0].id;
+  const open = compareRevisions(before, after, [], []);
+  const ambiguous = open.migrations.find(row => row.status === 'ambiguous');
+  assert.equal(ambiguous.candidates.length, 2);
+  assert.deepEqual(ambiguous.candidates.map(row => row.file).sort(), ['base.css', 'extra.css']);
+  assert.equal(ambiguous.reason, 'multiple-destinations');
+  assert.equal(open.counts.ambiguous, 1);
+  assert.equal(open.counts.moved, 0);
+  const confirmed = compareRevisions(before, after, [], [], [{
+    id: 'decision-1', createdAt: '2026-01-01T00:00:00.000Z',
+    before: { version: 'before', hash: before.hash },
+    after: { version: 'after', hash: after.hash },
+    fromRule, toRule: right,
+  }]);
+  const settled = confirmed.migrations.find(row => row.status === 'moved');
+  assert.equal(settled.to.file, 'extra.css');
+  assert.equal(settled.reason, 'confirmed-by-editor');
+  assert.equal(confirmed.counts.ambiguous, 0);
+});
+
+test('a new-version plan carries retained rules onto their new rule ids', () => {
+  const before = tinyVersion('before', [
+    { file: 'base.css', text: '.keep { color: red; }\n' },
+    { file: 'legacy.css', text: '.signal { color: navy; }\n.gone { color: olive; }\n' },
+  ]);
+  const after = tinyVersion('after', [
+    { file: 'base.css', text: '.keep { color: red; }\n.signal { color: navy; }\n' },
+    { file: 'legacy.css', text: '.retained { color: olive; }\n' },
+  ]);
+  const signal = before.sheets[1].tree.rules.find(item => item.selector === '.signal').id;
+  const gone = before.sheets[1].tree.rules.find(item => item.selector === '.gone').id;
+  const plan = {
+    id: 'plan-old',
+    source: { version: 'before', hash: before.hash },
+    pins: [signal, gone],
+    allocations: [
+      { id: signal, scenes: ['entry-desk'] },
+      { id: gone, scenes: ['gallery-guide'] },
+    ],
+  };
+  const carried = carryPlan({ plan, previousVersion: before, version: after, decisions: [] });
+  const moved = after.sheets[0].tree.rules.find(item => item.selector === '.signal').id;
+  assert.deepEqual(carried.pins, [moved]);
+  const retained = carried.carried.find(row => row.from.id === signal);
+  assert.equal(retained.action, 'retained');
+  assert.equal(retained.to.id, moved);
+  // .gone vanished without a candidate, so it waits for a person rather than being dropped silently.
+  const waiting = carried.carried.find(row => row.from.id === gone);
+  assert.equal(waiting.action, 'pending');
+  assert.deepEqual(carried.pending.map(row => row.reason), ['source-removed']);
+  assert.deepEqual(carried.pending[0].rule.scenes, ['gallery-guide']);
+  assert.deepEqual(carried.previous.pins, [signal, gone]);
+  assert.equal(carried.previous.id, plan.id);
+});
+
+test('a confirmed removal settles the carried retention', () => {
+  const before = tinyVersion('before', [{
+    file: 'base.css',
+    text: '.keep { color: red; }\n.gone { color: olive; }\n',
+  }]);
+  const after = tinyVersion('after', [{
+    file: 'base.css',
+    text: '.keep { color: red; }\n',
+  }]);
+  const gone = before.sheets[0].tree.rules.find(item => item.selector === '.gone').id;
+  const plan = {
+    id: 'plan-old',
+    source: { version: 'before', hash: before.hash },
+    pins: [gone],
+    allocations: [{ id: gone, scenes: ['entry-desk'] }],
+  };
+  const decisions = [{
+    id: 'decision-1', createdAt: '2026-01-01T00:00:00.000Z',
+    before: { version: 'before', hash: before.hash },
+    after: { version: 'after', hash: after.hash },
+    fromRule: gone, toRule: null,
+  }];
+  const carried = carryPlan({ plan, previousVersion: before, version: after, decisions });
+  assert.deepEqual(carried.pins, []);
+  assert.deepEqual(carried.pending, []);
+  const dropped = carried.carried.find(row => row.from.id === gone);
+  assert.equal(dropped.action, 'dropped');
+  assert.equal(dropped.reason, 'confirmed-deletion');
+  assert.deepEqual(carried.decisions, ['decision-1']);
 });
 
 test('a source revision review records text changes and preserves evidence references', async () => {

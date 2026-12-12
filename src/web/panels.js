@@ -161,9 +161,9 @@ export function matrixView(matrix, openRule) {
   ]);
 }
 
-export function ruleView(rule, pinned, change) {
+export function ruleView(rule, pinned, change, allowRetention = true) {
   const controls = [link('Open stylesheet', rule.url, { target: '_blank' })];
-  if (rule.sourceKind === 'entry') {
+  if (rule.sourceKind === 'entry' && allowRetention) {
     controls.unshift(button(pinned ? 'Remove retention' : 'Retain in shared files', change));
   }
   return section(rule.file + ':' + rule.line, [
@@ -173,19 +173,93 @@ export function ruleView(rule, pinned, change) {
   ]);
 }
 
-export function revisions(report) {
+export function revisions(report, { openRule, confirm, confirmDeletion }) {
   const rows = report.rows.filter(row => row.status !== 'unchanged');
-  const item = (rule) => rule
-    ? group([label(rule.file + ':' + rule.line), node('code', { text: rule.label }), label(names(rule.scenes))], 'rule-cell')
+  const item = (rule, version) => rule
+    ? group([
+      openRule
+        ? button(rule.label, () => openRule(rule.id, version), rule.file + ':' + rule.line)
+        : node('code', { text: rule.label }),
+      label(rule.file + ':' + rule.line),
+      label('Used: ' + names(rule.scenes) + ' · loaded: ' + names(rule.loaded)),
+    ], 'rule-cell')
     : null;
+  const changes = rows.filter(row => row.status !== 'added' && row.status !== 'removed');
+  const migrationRows = report.migrations.map(migration => [
+    label({ moved: 'Moved', ambiguous: 'Needs a decision', deleted: 'Removed' }[migration.status],
+      migration.status === 'moved' ? 'ok' : 'warn'),
+    item(migration.from, report.before.version),
+    migration.to
+      ? item(migration.to, report.after.version)
+      : migration.candidates.length
+        ? group(migration.candidates.map(candidate => group([
+          node('code', { text: candidate.label }),
+          label(candidate.file + ':' + candidate.line),
+          label('Used: ' + names(candidate.scenes) + ' · loaded: ' + names(candidate.loaded)),
+        ], 'rule-cell')), 'candidate-list')
+        : label('No destination', 'warn'),
+    migration.status === 'ambiguous'
+      ? group([
+        ...migration.candidates.map(candidate => button(
+          'Confirm ' + candidate.file + ':' + candidate.line,
+          () => confirm(migration, candidate.id),
+          'Keep ' + migration.from.label + ' at ' + candidate.label + ' in ' + candidate.file,
+        )),
+        button('Confirm removal', () => confirmDeletion(migration), 'Keep this rule deleted in the new revision'),
+      ], 'inline-actions')
+      : migration.status === 'deleted'
+        ? group([
+          label('No candidate carries this rule', 'warn'),
+          button('Confirm removal', () => confirmDeletion(migration), 'Keep this rule deleted in the new revision'),
+        ], 'inline-actions')
+        : label(migration.reason === 'confirmed-by-editor'
+          ? 'Confirmed ' + migration.to.file
+          : 'Unique destination in ' + migration.to.file, 'ok'),
+    String(migration.byteChange),
+  ]);
   return group([
     statistics(Object.entries(report.counts).map(([key, amount]) => [key.replace('-', ' '), amount])),
-    rows.length
-      ? table(['Change', report.before.version, report.after.version, 'Bytes Δ'], rows.map(row => [
-        row.status, item(row.before), item(row.after), String(row.byteChange),
+    detail('Recorded use in each revision', false, table(
+      ['Revision', 'Recordings', 'Scenes', 'Rules in use', 'Rules loaded'],
+      [report.before, report.after].map(side => [
+        side.version,
+        String(side.runs.length),
+        names(side.scenarios ?? []),
+        String(side.usedRules ?? 0),
+        String(side.loadedRules ?? 0),
+      ]),
+    )),
+    report.migrations.length
+      ? detail('Rule migrations between files', true,
+        table(['Result', report.before.version, report.after.version, 'Disposition', 'Bytes Δ'], migrationRows))
+      : null,
+    changes.length
+      ? table(['Change', report.before.version, report.after.version, 'Bytes Δ'], changes.map(row => [
+        row.status, item(row.before, report.before.version), item(row.after, report.after.version), String(row.byteChange),
       ]))
       : empty('The selected revisions have no recorded rule differences.'),
+    detail('Every added and removed rule', false,
+      table(['Change', report.before.version, report.after.version, 'Paired by migration'], rows
+        .filter(row => row.status === 'added' || row.status === 'removed')
+        .map(row => [
+          row.status,
+          item(row.before, report.before.version),
+          item(row.after, report.after.version),
+          row.migration ? 'yes · ' + row.migration.status : 'no',
+        ]))),
+    detail('Confirmed decisions for this pair', false, decisionTable(report.decisions ?? [])),
   ]);
+}
+
+function decisionTable(decisions) {
+  if (!decisions.length) return empty('No migration decision has been confirmed for this revision pair.');
+  return table(['Confirmed', 'From', 'To', 'Kind', 'Note'], decisions.map(decision => [
+    timestamp(decision.createdAt),
+    decision.fromRule,
+    decision.toRule ?? 'removed',
+    decision.reason,
+    decision.note || '—',
+  ]));
 }
 
 export function plans(rows, open) {
@@ -230,7 +304,7 @@ function archiveReports(reports, view) {
   ]));
 }
 
-export function planDetail(plan, reports, release, check, view) {
+export function planDetail(plan, reports, release, check, view, openPlan) {
   const verdict = release.eligible ? 'Eligible for release' : 'Release pending';
   return section(plan.source.version + ' · ' + timestamp(plan.createdAt), [
     statistics([
@@ -250,6 +324,7 @@ export function planDetail(plan, reports, release, check, view) {
         text: issue.scenario + ' · ' + ({ 'proof-differs': 'proof differs', 'over-budget': 'over budget', 'not-proofed': 'proof missing' })[issue.reason],
       })))
       : null,
+    plan.carry ? carriedPlan(plan.carry, openPlan) : null,
     deliveryTable(plan, check),
     detail('Download split stylesheets', true, planFiles(plan)),
     detail('Rule allocations', false, table(['Source rule', 'Used scenes', 'Placement', 'Reason'], plan.allocations.map(row => [
@@ -257,6 +332,45 @@ export function planDetail(plan, reports, release, check, view) {
     ]))),
     detail('Archived proofs', true, archiveReports(reports, view)),
   ]);
+}
+
+const pendingTerms = {
+  'ambiguous-destination': 'Several new rules could carry this retention — confirm one in the revision review',
+  'decision-no-longer-applies': 'The confirmed destination is no longer a candidate — confirm one again',
+  'source-removed': 'The source rule no longer exists — decide whether to drop the retention',
+  'destination-not-entry': 'The new rule is not in an entry stylesheet and cannot be retained',
+};
+
+function carriedPlan(carry, openPlan) {
+  return detail('Carried from ' + carry.previous.id + ' (' + carry.previous.source.version + ')', true, group([
+    group([
+      openPlan ? button('Open previous plan', () => openPlan(carry.previous.id), carry.previous.id) : null,
+      label('Its retained rules and allocations stay archived there.'),
+    ], 'inline-actions'),
+    carry.pending.length
+      ? group([
+        node('p', { text: 'Retentions waiting for an editor', className: 'warn' }),
+        table(['Previous rule', 'Used scenes', 'Why it is waiting', 'Candidates'], carry.pending.map(row => [
+          row.rule.id + ' · ' + row.rule.label,
+          names(row.rule.scenes),
+          pendingTerms[row.reason] ?? row.reason,
+          row.candidates.length ? names(row.candidates.map(candidate => candidate.file + ':' + candidate.line)) : '—',
+        ])),
+        node('p', {
+          text: 'Open Source revision review for the same two versions, confirm a destination or removal, then rebuild this plan.',
+          className: 'subtle',
+        }),
+      ], 'result-section')
+      : null,
+    carry.carried.length
+      ? table(['Previous rule', 'Outcome', 'New rule', 'Reason'], carry.carried.map(row => [
+        row.from.id + ' · ' + row.from.label,
+        row.action === 'retained' ? 'Retained' : row.action === 'dropped' ? 'Dropped' : 'Waiting',
+        row.to ? row.to.id + ' · ' + row.to.label : '—',
+        row.reason,
+      ]))
+      : empty('No retained rule was carried from the previous plan.'),
+  ]));
 }
 
 function showDifference(rows) {

@@ -97,6 +97,11 @@ function apiRoutes(room) {
     route(/^\/api\/runs\/([^/]+)$/, 'GET', ({ params }) => room.run(params[0])),
     route(/^\/api\/matrix$/, 'POST', ({ request }) => body(request).then(room.matrix)),
     route(/^\/api\/revision$/, 'POST', ({ request }) => body(request).then(room.revision)),
+    route(/^\/api\/decisions$/, 'GET', ({ request, url }) => room.decisions({
+      before: url.searchParams.get('before') ?? undefined,
+      after: url.searchParams.get('after') ?? undefined,
+    })),
+    route(/^\/api\/decisions$/, 'POST', ({ request }) => body(request).then(room.confirmDecision)),
     route(/^\/api\/rules\/([^/]+)\/([^/]+)$/, 'GET', ({ params }) => room.rule(...params)),
     route(/^\/api\/plans$/, 'GET', () => room.plans()),
     route(/^\/api\/plans$/, 'POST', ({ request }) => body(request).then(room.createPlan)),

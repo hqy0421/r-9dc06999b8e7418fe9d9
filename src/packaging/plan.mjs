@@ -79,7 +79,7 @@ function normalizePins(version, pins) {
   return new Set(pins);
 }
 
-export function assemblePlan({ version, runs, pins, budget }) {
+export function assemblePlan({ version, runs, pins, budget, carry = null }) {
   const matrix = makeMatrix(version, runs);
   const pinned = normalizePins(version, pins);
   const allocations = matrix.rows.map(rule => ({
@@ -95,6 +95,7 @@ export function assemblePlan({ version, runs, pins, budget }) {
     source: { version: version.id, hash: version.hash },
     scenarios: matrix.scenarios,
     pins: [...pinned],
+    carry,
     runIds: runs.map(run => run.id),
     allocations,
     files,

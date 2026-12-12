@@ -99,15 +99,16 @@ async function record() {
   await showRecording(run.id);
 }
 
-async function showRule(id) {
-  const rule = await request('/rules/' + state.version + '/' + encodeURIComponent(id));
+async function showRule(id, version = state.version) {
+  const rule = await request('/rules/' + version + '/' + encodeURIComponent(id));
   const pinned = state.pins.has(rule.id);
+  const retention = version === state.version;
   pick('rule-detail').replaceChildren(ruleView(rule, pinned, () => {
     if (pinned) state.pins.delete(rule.id);
     else state.pins.add(rule.id);
     pick('pin-count').textContent = state.pins.size + ' retained rules';
-    perform('Updating retention selection…', 'Retention selection updated.', () => showRule(id));
-  }));
+    perform('Updating retention selection…', 'Retention selection updated.', () => showRule(id, version));
+  }, retention ? rule.sourceKind === 'entry' : false));
 }
 
 function baseSelection() {
@@ -130,11 +131,25 @@ async function inspectMatrix() {
 }
 
 async function compare() {
-  const report = await request('/revision', {
-    before: pick('before').value,
-    after: pick('after').value,
+  const before = pick('before').value;
+  const after = pick('after').value;
+  const report = await request('/revision', { before, after });
+  const refresh = () => perform('Comparing source revisions…', 'Revision comparison ready.', compare);
+  const confirm = (migration, toRule) => perform('Saving migration decision…', 'Migration decision saved.', async () => {
+    await request('/decisions', {
+      before, after, fromRule: migration.from.id, toRule,
+    });
+    await refresh();
   });
-  pick('revision-result').replaceChildren(revisions(report));
+  const confirmDeletion = migration => perform('Saving migration decision…', 'Migration decision saved.', async () => {
+    await request('/decisions', { before, after, fromRule: migration.from.id, toRule: null });
+    await refresh();
+  });
+  pick('revision-result').replaceChildren(revisions(report, {
+    openRule: (id, version) => perform('Opening source rule…', 'Source rule opened.', () => showRule(id, version)),
+    confirm,
+    confirmDeletion,
+  }));
 }
 
 async function showProof(id) {
@@ -158,12 +173,21 @@ async function showPlan(id) {
   state.activePlan = plan.id;
   pick('plan-detail').replaceChildren(planDetail(plan, reports, release,
     scenario => perform('Running Chromium proof…', 'Proof archived.', () => proofPlan(scenario)),
-    reportId => perform('Opening archived proof…', 'Proof opened.', () => showProof(reportId))));
+    reportId => perform('Opening archived proof…', 'Proof opened.', () => showProof(reportId)),
+    planId => perform('Opening previous plan…', 'Plan opened.', () => showPlan(planId))));
   pick('proof-detail').replaceChildren();
 }
 
 async function refreshPlans() {
   const all = await request('/plans');
+  const options = all.filter(plan => plan.source.version !== state.version);
+  choose(pick('carry-from'), [
+    { id: '', title: 'No previous plan' },
+    ...options.map(plan => ({
+      id: plan.id,
+      title: plan.source.version + ' · ' + plan.scenarios.join(', '),
+    })),
+  ]);
   pick('plans').replaceChildren(plans(all, id =>
     perform('Opening plan…', 'Plan opened.', () => showPlan(id))));
 }
@@ -173,6 +197,7 @@ async function buildPlan() {
     ...baseSelection(),
     budget: pick('budget').valueAsNumber,
     pins: [...state.pins],
+    carryFrom: pick('carry-from').value || undefined,
   });
   await refreshPlans();
   await showPlan(plan.id);
@@ -192,7 +217,7 @@ function bind() {
     state.pins.clear();
     state.selected.clear();
     syncVersion();
-    await refreshRecordings();
+    await Promise.all([refreshRecordings(), refreshPlans()]);
     for (const id of ['capture-detail', 'inventory', 'rule-detail']) pick(id).replaceChildren();
   }));
   pick('inspect-selection').addEventListener('click', () =>
